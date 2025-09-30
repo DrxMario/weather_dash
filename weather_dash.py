@@ -6,6 +6,7 @@ Weather Dashboard
 import requests
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
+from io import BytesIO
 from inky.auto import auto
 import textwrap
 from datetime import datetime
@@ -21,16 +22,16 @@ class WeatherDisplayConfig:
     """Configuration class for customizable display settings"""
     
     def __init__(self):
-        # Display dimensions (will be set by inky display)
+        # Display dimensions
         self.width = None
         self.height = None
         
-        # Colors (adjust based on your inky display type)
+        # Colors
         self.bg_color = "white"
         self.text_color = "black"
-        self.accent_color = "yellow"  # For highlights/warnings
+        self.accent_color = "yellow"
         
-        # Fonts (adjust paths as needed for your system)
+        # Fonts
         self.title_font_size = 16
         self.header_font_size = 14
         self.body_font_size = 12
@@ -39,14 +40,15 @@ class WeatherDisplayConfig:
         # Layout settings
         self.margin = 10
         self.line_spacing = 5
-        self.section_spacing = 15
+        self.forecast_margin = 20
+        self.section_spacing = 35
 
 
 class WeatherDataProcessor:
     """Processes weather DataFrame for display"""
     
     @staticmethod
-    def process_forecast_data(df):
+    def process_forecast_data(df, max_rows = 6):
         """
         Process the weather forecast DataFrame
         """
@@ -60,7 +62,8 @@ class WeatherDataProcessor:
             'current_humidity': None,
             'high': None,
             'low': None,
-            'forecast': []
+            'icon': None,
+            'forecast': [],
         }
         
         try:
@@ -80,11 +83,14 @@ class WeatherDataProcessor:
             
             # Process forecast
             for idx, row in fore_df.reset_index().iterrows(): # 24 hr forecast in 3 hr chunks
+                if idx >= max_rows:
+                    continue
                 fc_data = { 
                     'time': row.get('Time', 'Time'),
                     'temp': row.get('Temperature (F)', 'Temp'),
                     'feels_like': row.get('Feels Like (F)', 'Temp Feel'),
-                    'condition': row.get('Weather', 'Condition')
+                    'condition': row.get('Weather', 'Condition'),
+                    'icon': row.get('Icon', '10d@4x')
                 }
                 processed['forecast'].append(fc_data)
                 
@@ -155,6 +161,30 @@ class WeatherDisplayRenderer:
         
         return y_pos + self.config.section_spacing
     
+    def draw_weather_icon(self, x, y, icon_str='10d@4x', size=50):
+        """Draw a weather icon from URL at the specified position"""
+        try:
+            url = f'https://openweathermap.org/img/wn/{icon_str}.png'
+            response = requests.get(url, timeout=10)
+            response.raise_for_status()
+            
+            icon = Image.open(BytesIO(response.content))
+            icon = icon.resize((size, size), Image.LANCZOS)
+            
+            # Convert for e-ink display
+            if self.image.mode in ['L', '1']:
+                icon = icon.convert(self.image.mode)
+            elif icon.mode == 'RGBA':
+                background = Image.new('RGB', icon.size, (255, 255, 255))
+                background.paste(icon, mask=icon.split()[3])
+                icon = background
+            
+            self.image.paste(icon, (x, y))
+            return size
+        except Exception as e:
+            logger.error(f"Failed to load weather icon: {e}")
+            return 0
+    
     def draw_forecast(self, forecast, y_pos):
         """Draw forecast information"""
         if not forecast:
@@ -163,37 +193,50 @@ class WeatherDisplayRenderer:
         font = self.get_font(self.config.body_font_size)
         small_font = self.get_font(self.config.small_font_size)
         
-        # Forecast header
-        header_text = "Forecast:"
-        self.draw.text((self.config.margin, y_pos), header_text, 
-                      fill=self.config.accent_color, font=font)
-        bbox = self.draw.textbbox((0, 0), header_text, font=font)
-        y_pos += bbox[3] - bbox[1] + self.config.line_spacing
+        # # Forecast header
+        # header_text = "Forecast:"
+        # self.draw.text((self.config.margin, y_pos), header_text, 
+        #               fill=self.config.accent_color, font=font)
+        # bbox = self.draw.textbbox((0, 0), header_text, font=font)
+        # y_pos += bbox[3] - bbox[1] + self.config.line_spacing
         
-        # Draw each forecast timepoint
+        
+        # Init position and draw each forecast timepoint
+        row_y_pos = y_pos 
+        x_pos = self.config.margin
+
         for tp in forecast:
-            if y_pos > self.config.height - 30:  # Leave space for footer
-                break
+            y_pos = row_y_pos # reset height 
                 
             # Format date
             time_str = str(tp.get('time', 'Unknown'))
-            if len(time_str) > 10:
-                time_str = time_str[:10]
+            time_str = time_str[-8:]
                 
             # Create forecast line
             temp = tp.get('temp', 'N/A')
             condition = tp.get('condition', 'Unknown')
-
+            condition = textwrap.fill(condition, width=10)
             temp_str = f"{temp}°F"
-            forecast_line = f"{time_str}: {temp_str} - {condition}"
+
+            forecast_line = f"{time_str}\n{temp_str}\n{condition}"
+
+            # Draw forecast icon
+            y_pos += self.draw_weather_icon(
+                x_pos, 
+                y_pos, 
+                icon_str = tp.get('icon', '10d@4x'), 
+                size = 50
+            )
             
-            # Wrap text if too long
-            wrapped_forecast = textwrap.fill(forecast_line, width=35)
-            for line in wrapped_forecast.split('\n'):
-                self.draw.text((self.config.margin + 10, y_pos), line, 
+            # Draw forecast text
+            max_width = 0
+            for line in forecast_line.split('\n'):
+                self.draw.text((x_pos, y_pos), line, 
                               fill=self.config.text_color, font=small_font)
                 bbox = self.draw.textbbox((0, 0), line, font=small_font)
                 y_pos += bbox[3] - bbox[1] + self.config.line_spacing
+                max_width = max(max_width, bbox[2] - bbox[0] + self.config.forecast_margin)
+            x_pos += max_width
         
         return y_pos
     
@@ -323,6 +366,7 @@ def get_weather_forecast(zip_code, api_key):
     weather_dict = {
         'Time': [],
         'Weather': [],
+        'Icon': [],
         'Humidity': [],
         'Temperature (F)': [],
         'Feels Like (F)': [],
@@ -331,7 +375,8 @@ def get_weather_forecast(zip_code, api_key):
 
     # Format the current weather
     weather_dict['Time'].append('Current')
-    weather_dict['Weather'].append(current_data['weather'][0]['description'])
+    weather_dict['Weather'].append(current_data['weather'][0]['main'])
+    weather_dict['Icon'].append(current_data['weather'][0]['icon'])
     weather_dict['Humidity'].append(current_data['main']['humidity'])
     weather_dict['Temperature (F)'].append(current_data['main']['temp'])
     weather_dict['Feels Like (F)'].append(current_data['main']['feels_like'])
@@ -339,19 +384,14 @@ def get_weather_forecast(zip_code, api_key):
     
     # Loop through the hourly forecast
     for entry in future_data['list']:
-        time = entry['dt_txt']
-        weather_type = entry['weather'][0]['description']  
-        temp_fahrenheit = entry['main']['temp']
-        curr_humidity = entry['main']['humidity']
-        temp_feel = entry['main']['feels_like']
-        temp_celsius = (temp_fahrenheit - 32) * 5.0/9.0 
         
-        weather_dict['Time'].append(time)
-        weather_dict['Weather'].append(weather_type)
-        weather_dict['Humidity'].append(curr_humidity)
-        weather_dict['Temperature (F)'].append(temp_fahrenheit)
-        weather_dict['Feels Like (F)'].append(temp_feel)
-        weather_dict['Temperature (C)'].append(temp_celsius)
+        weather_dict['Time'].append( entry['dt_txt'])
+        weather_dict['Weather'].append(entry['weather'][0]['main'])
+        weather_dict['Icon'].append(entry['weather'][0]['icon'])
+        weather_dict['Humidity'].append( entry['main']['humidity'])
+        weather_dict['Temperature (F)'].append(entry['main']['temp'])
+        weather_dict['Feels Like (F)'].append(entry['main']['feels_like'])
+        weather_dict['Temperature (C)'].append((entry['main']['temp'] -32 )* 5.0/9.0 )
     
     # Shape into df
     df = pd.DataFrame(weather_dict).set_index('Time')
@@ -362,15 +402,28 @@ def get_weather_forecast(zip_code, api_key):
 def main():
     """Main function to run the weather display"""
     import sys
+    import time
+    import signal
     
-    # Check for test mode
+    # Check for different modes
     test_mode = '--test' in sys.argv or '--local' in sys.argv
+    loop_mode = '--loop' in sys.argv
+
+    # Get update interval (default 15 minutes)
+    update_interval = 15 * 60
+    if '--interval' in sys.argv:
+        try:
+            interval_index = sys.argv.index('--interval') + 1
+            if interval_index < len(sys.argv):
+                update_interval = int(sys.argv[interval_index]) * 60
+        except (ValueError, IndexError):
+            logger.warning("Invalid interval specified, using default 15 minutes")
 
 
     # Initialize the display manager
     if test_mode:
         display_manager = WeatherDisplayManager(test_mode=True, test_width=400, test_height=300)
-        logger.info("Running in TEST MODE - will save image file instead of using Inky display")
+        logger.info("Running in test mode - will save image file")
     else:
         display_manager = WeatherDisplayManager()
     
@@ -379,71 +432,89 @@ def main():
         logger.error("Failed to initialize display. Exiting.")
         return
     
+    # Setup graceful shutdown handler
+    shutdown_flag = {'stop': False}
+    
+    def signal_handler(signum, frame):
+        logger.info("Shutdown signal received. Stopping...")
+        shutdown_flag['stop'] = True
+    
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    # Main update loop
+    update_count = 0
+    
     try:
-        # Get weather forecast data
-        logger.info("Fetching weather forecast...")
-        zip_code = '60614'
-        api_key = os.getenv('OPENWEATHERMAP_API_KEY')
-        weather_data = get_weather_forecast(zip_code, api_key)
-        
-        if weather_data is None or weather_data.empty:
-            logger.error("No weather data available")
-            return
-        
-        # Update the display
-        if test_mode:
-            # In test mode, you can specify a custom filename
-            output_file = None
-            if '--output' in sys.argv:
-                try:
-                    output_index = sys.argv.index('--output') + 1
-                    if output_index < len(sys.argv):
-                        output_file = sys.argv[output_index]
-                except (ValueError, IndexError):
-                    pass
+        while not shutdown_flag['stop']:
+            update_count += 1
+
+            try:
+                # Get weather forecast data
+                logger.info("Fetching weather forecast...")
+                zip_code = '60614'
+                api_key = os.getenv('OPENWEATHERMAP_API_KEY')
+                weather_data = get_weather_forecast(zip_code, api_key)
+                
+                if weather_data is None or weather_data.empty:
+                    logger.error("No weather data available")
+                    if not loop_mode:
+                        return
+                else:
+                    # Update the display
+                    logger.error("Updating display...")
+
+                    if test_mode:
+                        # In test mode, you can specify a custom filename
+                        output_file = None
+                        if '--output' in sys.argv:
+                            try:
+                                output_index = sys.argv.index('--output') + 1
+                                if output_index < len(sys.argv):
+                                    output_file = sys.argv[output_index]
+                            except (ValueError, IndexError):
+                                pass
+                
+                        success = display_manager.update_display(weather_data, output_file)
+                    
+                        if success:
+                            filename = output_file or "weather_display_test.png"
+                            logger.info(f"Test display saved as {filename}")
+                    else:
+                        success = display_manager.update_display(weather_data)
+                
+                        if success:
+                            logger.info("Weather display updated successfully!")
+                    if not success:
+                        logger.error("Failed to update weather display")
+
+            except Exception as e:
+                logger.error(f"Error in update cycle: {e}")
+                if not loop_mode:
+                    raise
+                
+            # If not in loop mode, exit after first update
+            if not loop_mode:
+                break
+                
+            # Wait for next update interval
+            if not shutdown_flag['stop']:
+                logger.info(f"Next update in {update_interval // 60} minutes. Press Ctrl+C to stop.")
+                
+                # Sleep in smaller chunks to be responsive to shutdown signal
+                sleep_remaining = update_interval
+                while sleep_remaining > 0 and not shutdown_flag['stop']:
+                    sleep_time = min(5, sleep_remaining)  # Check every 5 seconds
+                    time.sleep(sleep_time)
+                    sleep_remaining -= sleep_time
             
-            success = display_manager.update_display(weather_data, output_file)
-            
-            if success:
-                filename = output_file or "weather_display_test.png"
-                logger.info(f"Test completed! Check {filename} to see your weather display")
-        else:
-            success = display_manager.update_display(weather_data)
-            
-            if success:
-                logger.info("Weather display updated successfully!")
-            else:
-                logger.error("Failed to update weather display")
-            
+        logger.info(f"Display updates completed. Total updates: {update_count}")
+                        
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user. Shutting down...")
     except Exception as e:
-        logger.error(f"Error in main execution: {e}")
-
-
-def run_test(width = 400, height = 300):
-    """Test function without attached display"""
-
-    zip_code = '60614'
-    api_key = os.getenv('OPENWEATHERMAP_API_KEY')
-    weather_data = get_weather_forecast(zip_code, api_key)
-    
-    logger.info(f"Generating test display... ({width}x{height})")
-    
-    display_manager = WeatherDisplayManager(test_mode=True, test_width=width, test_height=height)
-    display_manager.initialize_display()
-    
-    filename = f"weather_display_{width}x{height}.png"
-    success = display_manager.update_display(weather_data, filename)
-    
-    if success:
-        logger.info(f"Generated {filename}")
-    else:
-        logger.error(f"Failed to generate {filename}")
-
+        logger.error(f"Fatal error in main execution: {e}")
+        raise
 
 if __name__ == "__main__":
-    import sys
-    
-    if '--test' in sys.argv:
-        run_test()
-    else:
-        main()
+    main()
