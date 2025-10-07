@@ -39,6 +39,7 @@ class WeatherDisplayConfig:
         
         # Layout settings
         self.margin = 10
+        self.padding = 5
         self.line_spacing = 5
         self.forecast_margin = 20
         self.section_spacing = 35
@@ -115,16 +116,93 @@ class WeatherDisplayRenderer:
         self.image = Image.new("RGB", (width, height), self.config.bg_color)
         self.draw = ImageDraw.Draw(self.image)
         
-    def get_font(self, size):
-        """Get font of specified size with fallback"""
-        try:
-            # Try to load a nice font (adjust path as needed)
-            return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", size)
-        except:
+    def get_font(self, size, google_font='Inter'):
+        """
+        Get font of specified size with Google Fonts support
+        
+        Args:
+            size: Font size in points
+            google_font: Google Font name
+        """
+        font_path = self._get_google_font(google_font)
+        if font_path:
             try:
-                return ImageFont.truetype("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", size)
-            except:
-                return ImageFont.load_default()
+                return ImageFont.truetype(font_path, size)
+            except Exception as e:
+                logger.warning(f"Failed to load Google Font {google_font}: {e}")
+        
+        # Fallback to default
+        return ImageFont.load_default()
+
+    def _get_google_font(self, font_name, weight=500):
+        """
+        Download a Google Font and cache it locally
+        
+        Args:
+            font_name: Name of the Google Font (e.g., "Roboto", "Open Sans")
+            weight: Font weight (100-900, default 400 for regular)
+        
+        Returns:
+            Path to the downloaded font file, or None if download fails
+        """
+        import os
+        import requests
+        from pathlib import Path
+        
+        # Create fonts cache directory
+        cache_dir = Path.home() / '.weather_display_fonts'
+        cache_dir.mkdir(exist_ok=True)
+        
+        # Sanitize font name for filename
+        safe_font_name = font_name.replace(' ', '_')
+        font_file = cache_dir / f"{safe_font_name}_{weight}.ttf"
+        
+        # Return cached font if it exists
+        if font_file.exists():
+            return str(font_file)
+        
+        try:
+            # Google Fonts API endpoint
+            # This uses a direct download approach
+            font_name_url = font_name.replace(' ', '+')
+            
+            # Get font CSS from Google Fonts
+            css_url = f"https://fonts.googleapis.com/css2?family={font_name_url}:wght@{weight}&display=swap"
+            
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+            
+            response = requests.get(css_url, headers=headers, timeout=10)
+            response.raise_for_status()
+            
+            # Parse the CSS to find the .ttf URL
+            css_content = response.text
+            
+            # Extract TTF URL from CSS (look for url() with .ttf)
+            import re
+            ttf_match = re.search(r'url\((https://[^)]+\.ttf)\)', css_content)
+            
+            if not ttf_match:
+                logger.warning(f"Could not find TTF URL for {font_name}")
+                return None
+            
+            ttf_url = ttf_match.group(1)
+            
+            # Download the font file
+            logger.info(f"Downloading Google Font: {font_name} (weight {weight})...")
+            font_response = requests.get(ttf_url, timeout=10)
+            font_response.raise_for_status()
+            
+            # Save to cache
+            font_file.write_bytes(font_response.content)
+            logger.info(f"Cached Google Font at {font_file}")
+            
+            return str(font_file)
+            
+        except Exception as e:
+            logger.error(f"Failed to download Google Font {font_name}: {e}")
+            return None
     
     def draw_title(self, text, y_pos=None):
         """Draw the main title"""
@@ -142,22 +220,40 @@ class WeatherDisplayRenderer:
     def draw_current_weather(self, temp, feel, condition, humidity, high, low, y_pos):
         """Draw current weather information"""
         font = self.get_font(self.config.header_font_size)
+
+        # Layout vars
+        x_0 = self.config.margin
+        x_end = self.config.width - self.config.margin
+        y_0 = y_pos
+        x_0_text = x_0 + self.config.padding
         
         # Current temperature
         temp_text = f"Current: {temp}°F (feels like {feel})"
-        self.draw.text((self.config.margin, y_pos), temp_text, 
-                        fill=self.config.text_color, font=font)
+        self.draw.text(
+            (x_0_text, y_pos), 
+            temp_text,
+            fill=self.config.text_color, 
+            font=font
+        )
         bbox = self.draw.textbbox((0, 0), temp_text, font=font)
         y_pos += bbox[3] - bbox[1] + self.config.line_spacing
     
         # Current condition
-        condition_text = f"{condition}, {humidity} humidity, {high}°F/{low}°F"
+        condition_text = f"{condition}, {humidity}% humidity, {high}°F/{low}°F"
         wrapped_condition = textwrap.fill(condition_text, width=30)
         for line in wrapped_condition.split('\n'):
-            self.draw.text((self.config.margin, y_pos), line, 
+            self.draw.text((x_0_text, y_pos), line, 
                             fill=self.config.text_color, font=font)
             bbox = self.draw.textbbox((0, 0), line, font=font)
             y_pos += bbox[3] - bbox[1] + self.config.line_spacing
+
+
+        # Draw border
+        self.draw.rounded_rectangle(
+            [x_0, y_0, x_end, y_pos], 
+            radius = 3, 
+            outline = self.config.text_color
+        )
         
         return y_pos + self.config.section_spacing
     
@@ -210,7 +306,8 @@ class WeatherDisplayRenderer:
                 
             # Format date
             time_str = str(tp.get('time', 'Unknown'))
-            time_str = time_str[-8:]
+            time_obj = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+            time_str = time_obj.strftime('%I %p')
                 
             # Create forecast line
             temp = tp.get('temp', 'N/A')
@@ -378,9 +475,9 @@ def get_weather_forecast(zip_code, api_key):
     weather_dict['Weather'].append(current_data['weather'][0]['main'])
     weather_dict['Icon'].append(current_data['weather'][0]['icon'])
     weather_dict['Humidity'].append(current_data['main']['humidity'])
-    weather_dict['Temperature (F)'].append(current_data['main']['temp'])
-    weather_dict['Feels Like (F)'].append(current_data['main']['feels_like'])
-    weather_dict['Temperature (C)'].append((current_data['main']['temp']- 32) * 5.0/9.0 )
+    weather_dict['Temperature (F)'].append(round(current_data['main']['temp']))
+    weather_dict['Feels Like (F)'].append(round(current_data['main']['feels_like']))
+    weather_dict['Temperature (C)'].append(round((current_data['main']['temp']- 32) * 5.0/9.0 ))
     
     # Loop through the hourly forecast
     for entry in future_data['list']:
@@ -388,10 +485,10 @@ def get_weather_forecast(zip_code, api_key):
         weather_dict['Time'].append( entry['dt_txt'])
         weather_dict['Weather'].append(entry['weather'][0]['main'])
         weather_dict['Icon'].append(entry['weather'][0]['icon'])
-        weather_dict['Humidity'].append( entry['main']['humidity'])
-        weather_dict['Temperature (F)'].append(entry['main']['temp'])
-        weather_dict['Feels Like (F)'].append(entry['main']['feels_like'])
-        weather_dict['Temperature (C)'].append((entry['main']['temp'] -32 )* 5.0/9.0 )
+        weather_dict['Humidity'].append(entry['main']['humidity'])
+        weather_dict['Temperature (F)'].append(round(entry['main']['temp']))
+        weather_dict['Feels Like (F)'].append(round(entry['main']['feels_like']))
+        weather_dict['Temperature (C)'].append(round((entry['main']['temp'] -32 )* 5.0/9.0 ))
     
     # Shape into df
     df = pd.DataFrame(weather_dict).set_index('Time')
